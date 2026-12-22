@@ -18,3 +18,17 @@ class Message(models.Model):
 
     class Meta:
         ordering = ['id']
+
+
+class ChatRequest(models.Model):
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+    client_turn_id = models.UUIDField()
+    prompt = models.TextField()
+    conversation_id_requested = models.UUIDField(null=True)
+    assistant = models.OneToOneField(Message, null=True, on_delete=models.CASCADE)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['user', 'client_turn_id'], name='chat_unique_client_turn'),
+        ]

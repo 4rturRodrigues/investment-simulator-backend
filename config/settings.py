@@ -30,11 +30,20 @@ USE_TZ = True
 TIME_ZONE = 'America/Fortaleza'
 LANGUAGE_CODE = 'pt-br'
 CORS_ALLOWED_ORIGINS = os.getenv('CORS_ALLOWED_ORIGINS', 'http://localhost:4200').split(',')
+CSRF_TRUSTED_ORIGINS = [
+    origin.strip() for origin in os.getenv(
+        'CSRF_TRUSTED_ORIGINS',
+        'http://localhost:4200,http://127.0.0.1:4200' if DEBUG else '',
+    ).split(',') if origin.strip()
+]
 REST_FRAMEWORK = {
     'DEFAULT_AUTHENTICATION_CLASSES': ['rest_framework.authentication.TokenAuthentication'],
     'DEFAULT_PERMISSION_CLASSES': ['rest_framework.permissions.IsAuthenticated'],
     'DEFAULT_THROTTLE_CLASSES': ['rest_framework.throttling.UserRateThrottle'],
-    'DEFAULT_THROTTLE_RATES': {'user': '30/min'},
+    'DEFAULT_THROTTLE_RATES': {
+        'user': '30/min',
+        'guest_chat': os.getenv('CHAT_GUEST_RATE', '120/min'),
+    },
     'DEFAULT_RENDERER_CLASSES': ['rest_framework.renderers.JSONRenderer'],
 }
 OPENAI_API_KEY = os.getenv('OPENAI_API_KEY', '')

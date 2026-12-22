@@ -24,18 +24,17 @@ pip install -r requirements.lock
 cp .env.example .env
 # Preencha OPENAI_API_KEY e ajuste DJANGO_SECRET_KEY no .env.
 python manage.py migrate
-python manage.py createsuperuser
-python manage.py drf_create_token SEU_USUARIO
-python manage.py runserver
+uvicorn config.asgi:application --host 127.0.0.1 --port 8000
 ```
 
-O token deve ser mantido privado. As rotas de chat, ferramentas e histórico exigem `Authorization: Token ...`. Usuários podem ser provisionados pelas ferramentas de administração do Django; não há cadastro público nem endpoint de login nesta versão. Em produção, use HTTPS, servidor WSGI/ASGI, `DJANGO_DEBUG=False`, chave secreta própria e hosts/origens explícitos. `runserver` é apenas para desenvolvimento.
+O frontend abre uma sessão de visitante automaticamente no primeiro envio. O histórico usa o cookie de sessão do Django e os POSTs do navegador usam proteção CSRF. Clientes externos podem usar `Authorization: Token ...` com um usuário e token provisionados pelo Django. O limite padrão agregado de visitantes é de 120 requisições de sessão ou chat por minuto por endereço IP visto pelo Django. Configure `CHAT_GUEST_RATE` conforme o tráfego e a topologia do proxy. Em produção, use HTTPS, servidor ASGI, `DJANGO_DEBUG=False`, chave secreta própria e hosts/origens explícitos. O modo WSGI entrega a resposta JSON completa. Em produção, encaminhe a rota de chat sem buffering e configure o timeout total do proxy para comportar os 240 segundos da execução.
 
 ## Rotas
 
 | Método | Rota | Uso |
 | --- | --- | --- |
 | GET | `/api/health/` | Disponibilidade, sem autenticação |
+| GET/POST | `/api/chat/session/` | Consultar a sessão e obter CSRF / iniciar uma sessão de visitante |
 | POST | `/api/chat/` | Enviar prompt; `conversation_id` opcional para continuar |
 | GET | `/api/conversations/<uuid>/` | Histórico da conversa do usuário autenticado |
 | GET | `/api/tools/` | Ferramentas e esquemas disponíveis |
@@ -46,6 +45,10 @@ curl http://localhost:8000/api/chat/ \
   -H 'Content-Type: application/json' \
   -d '{"prompt":"Simule R$ 1000 iniciais, R$ 100 por mês, por 12 meses, com taxa efetiva anual de 12%."}'
 ```
+
+Para observar os eventos conforme são entregues, acrescente `-N -H 'Accept: application/x-ndjson'` ao comando. Cada linha contém um objeto JSON. O servidor fornece `answer_delta` para texto, `answer_reset` para substituir texto provisório, `tool_result` para resultados validados e `heartbeat` durante a espera. O evento `done` informa `conversation_id` e `turn_id` após a gravação. Um evento `error` encerra o stream com falha.
+
+Clientes podem enviar `client_turn_id` como UUID. Se perderem a conexão, podem reenviar o mesmo prompt, conversa e UUID para recuperar um turno gravado. Um turno em andamento devolve HTTP 409. O servidor descarta uma tentativa interrompida antes da gravação, permitindo reenviar o pedido.
 
 Exemplo de estrutura de resposta (o texto varia conforme a IA):
 

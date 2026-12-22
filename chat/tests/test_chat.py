@@ -1,9 +1,10 @@
+import asyncio
 import json
 from unittest.mock import Mock, patch
 import httpx
 from django.contrib.auth import get_user_model
 from django.test import SimpleTestCase, override_settings
-from rest_framework.test import APITestCase
+from rest_framework.test import APITestCase, APITransactionTestCase
 from chat.models import Conversation, Message
 from chat.services import AIError, OpenAIProvider, run_chat
 from chat.tools import execute_tool
@@ -288,3 +289,136 @@ class ChatAPITests(APITestCase):
         self.assertEqual(self.client.post('/api/chat/', {'prompt': 'oi'}).status_code, 503)
         self.assertEqual(Conversation.objects.count(), 0)
         self.assertEqual(Message.objects.count(), 0)
+
+
+@override_settings(OPENAI_API_KEY='test-key', ALLOWED_HOSTS=['localhost'])
+class StreamingChatTests(APITransactionTestCase):
+    def setUp(self):
+        from rest_framework.authtoken.models import Token
+
+        user = get_user_model().objects.create_user(username='stream-user')
+        self.token = Token.objects.create(user=user).key
+        self.payload = {'prompt': 'Simule um cenário.',
+                        'client_turn_id': '75249a23-c0cc-4872-b6f3-879079097121'}
+
+    async def post_turn(self):
+        from asgiref.testing import ApplicationCommunicator
+        from django.core.asgi import get_asgi_application
+
+        payload = json.dumps(self.payload).encode()
+        client = ApplicationCommunicator(get_asgi_application(), {
+            'type': 'http', 'method': 'POST', 'path': '/api/chat/', 'query_string': b'',
+            'headers': [(b'host', b'localhost'), (b'content-type', b'application/json'),
+                        (b'content-length', str(len(payload)).encode()),
+                        (b'accept', b'application/x-ndjson'),
+                        (b'authorization', f'Token {self.token}'.encode())],
+        })
+        await client.send_input({'type': 'http.request', 'body': payload})
+        return client, await client.receive_output(timeout=3)
+
+    async def read_events(self, client):
+        events = []
+        while (body := await client.receive_output(timeout=3)).get('more_body'):
+            events.append(json.loads(body['body']))
+        await client.wait(timeout=3)
+        return events
+
+    def test_emits_validated_result_early_and_replays_committed_turn(self):
+        async def provider_stream(provider, messages, client):
+            if messages[-1].get('role') == 'user':
+                yield 'delta', 'Vou calcular.'
+                yield 'completed', call()['output']
+            else:
+                await finish.wait()
+                yield 'delta', 'Cenário '
+                yield 'delta', 'calculado.'
+                yield 'completed', final('Cenário calculado.')['output']
+
+        async def check():
+            with patch.object(OpenAIProvider, 'stream', provider_stream):
+                client, response = await self.post_turn()
+                self.assertEqual(response['status'], 200)
+                self.assertIn(b'application/x-ndjson', dict(response['headers'])[b'Content-Type'])
+                for kind in ('heartbeat', 'answer_delta', 'answer_reset', 'tool_result'):
+                    event = json.loads((await client.receive_output(timeout=3))['body'])
+                    self.assertEqual(event['type'], kind)
+                self.assertEqual(event['tool_result']['result']['balances'][-1], '2200.00')
+                finish.set()
+                received = await self.read_events(client)
+            self.assertEqual([event['type'] for event in received],
+                             ['answer_delta', 'answer_delta', 'done'])
+            with patch.object(OpenAIProvider, 'stream', side_effect=AssertionError('duplicate run')):
+                client, response = await self.post_turn()
+                self.assertEqual(response['status'], 200)
+                replayed = await self.read_events(client)
+            self.assertEqual(replayed[-1], received[-1])
+            return received[-1]
+
+        finish = asyncio.Event()
+        done = asyncio.run(check())
+        assistant = Message.objects.get(id=done['turn_id'])
+        self.assertEqual(assistant.content, 'Cenário calculado.')
+        self.assertEqual(str(assistant.conversation_id), done['conversation_id'])
+        self.assertEqual(Message.objects.count(), 2)
+
+    def test_closing_stream_releases_turn_for_retry(self):
+        from chat.models import ChatRequest
+
+        async def provider_stream(provider, messages, client):
+            try:
+                yield 'delta', 'Parcial'
+                await asyncio.Event().wait()
+            finally:
+                stopped.set()
+
+        async def check():
+            with patch.object(OpenAIProvider, 'stream', provider_stream):
+                client, response = await self.post_turn()
+                self.assertEqual(response['status'], 200)
+                await client.receive_output(timeout=3)
+                self.assertEqual(json.loads((await client.receive_output(timeout=3))['body'])['text'],
+                                 'Parcial')
+                duplicate, response = await self.post_turn()
+                self.assertEqual(response['status'], 409)
+                await duplicate.wait(timeout=3)
+                await client.send_input({'type': 'http.disconnect'})
+                await client.wait(timeout=3)
+                self.assertTrue(stopped.is_set())
+
+        stopped = asyncio.Event()
+        asyncio.run(check())
+        self.assertFalse(ChatRequest.objects.exists())
+        self.assertFalse(Message.objects.exists())
+
+
+class BrowserChatTests(APITestCase):
+    @patch('chat.views.run_chat', return_value={'answer': 'Resposta da IA.', 'tool_results': []})
+    def test_guest_can_send_without_token_and_history_is_session_scoped(self, run):
+        from rest_framework.test import APIClient
+
+        browser = APIClient(enforce_csrf_checks=True)
+        self.assertEqual(browser.get('/api/conversations/').status_code, 401)
+        session = browser.get('/api/chat/session/')
+        self.assertFalse(session.data['authenticated'])
+        self.assertFalse(get_user_model().objects.exists())
+        self.assertEqual(browser.post('/api/chat/session/').status_code, 403)
+        session = browser.post('/api/chat/session/', HTTP_X_CSRFTOKEN=session.data['csrf_token'])
+        self.assertEqual(session.status_code, 200)
+        self.assertTrue(session.data['authenticated'])
+        self.assertFalse(get_user_model().objects.get().has_usable_password())
+
+        self.assertEqual(browser.post('/api/chat/', {'prompt': 'Olá'}).status_code, 403)
+        turn = browser.post('/api/chat/', {'prompt': 'Olá'},
+                            HTTP_X_CSRFTOKEN=session.data['csrf_token'])
+        self.assertEqual(turn.status_code, 200)
+        self.assertEqual(turn.data['answer'], 'Resposta da IA.')
+        run.assert_called_once_with([], 'Olá')
+        conversation_id = turn.data['conversation_id']
+        self.assertEqual(browser.get('/api/conversations/').data[0]['conversation_id'], conversation_id)
+        self.assertTrue(browser.get('/api/chat/session/').data['authenticated'])
+
+        other = APIClient(enforce_csrf_checks=True)
+        other_session = other.get('/api/chat/session/')
+        other.post('/api/chat/session/', HTTP_X_CSRFTOKEN=other_session.data['csrf_token'])
+        self.assertEqual(other.get('/api/conversations/').data, [])
+        self.assertEqual(other.get(f'/api/conversations/{conversation_id}/').status_code, 404)

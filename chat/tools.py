@@ -58,11 +58,14 @@ def simulate_investment(*, initial_amount, monthly_contribution, annual_rate, mo
         balance = Decimal(str(initial_amount))
         contribution = Decimal(str(monthly_contribution))
         monthly_growth = annual_growth_factor(annual_rate) ** (Decimal(1) / 12)
+        balances = [money(balance)]
         for _ in range(months):
             balance = balance * monthly_growth + contribution
+            balances.append(money(balance))
         invested = Decimal(str(initial_amount)) + contribution * months
         return {'currency': 'BRL', 'final_amount': money(balance),
                 'total_invested': money(invested), 'earnings': money(balance - invested),
+                'balances': balances,
                 'months': months, 'assumptions': ASSUMPTIONS}
 
 

@@ -1,4 +1,6 @@
+import asyncio
 import json
+from contextlib import aclosing
 import httpx
 from django.conf import settings
 from .tools import TOOLS, execute_tool
@@ -7,6 +9,8 @@ INSTRUCTIONS = '''Você é o assistente do simulador de investimentos. Responda 
 Use exclusivamente as ferramentas fornecidas para executar funções e obter resultados.
 Use timeToGoal para calcular o prazo até uma meta e contributionToGoal para calcular
 o aporte mensal necessário em um prazo. Use simulate_investment para projetar o saldo.
+Para comparar cenários, chame simulate_investment uma vez para cada cenário, inclusive
+quando o pedido se referir a cenários anteriores. O chat monta a comparação com os resultados.
 Use parâmetros fornecidos pelo usuário no pedido ou no contexto da conversa. Nas ferramentas,
 envie null para parâmetros omitidos que tenham padrão, inclusive quando o texto do cliente
 listar esses valores como padrões. Peça esclarecimentos quando faltar um parâmetro sem padrão.
@@ -63,15 +67,18 @@ class OpenAIProvider:
         if not settings.OPENAI_API_KEY:
             raise AIError('Configure OPENAI_API_KEY no servidor.', 503)
 
+    def request_body(self, messages):
+        return {'model': settings.OPENAI_MODEL, 'instructions': INSTRUCTIONS,
+                'input': messages, 'tools': [t.definition() for t in TOOLS.values()],
+                'max_output_tokens': 2000, 'store': False}
+
     def respond(self, messages):
         try:
             with httpx.Client(timeout=45) as client:
                 response = client.post(
                     'https://api.openai.com/v1/responses',
                     headers={'Authorization': f'Bearer {settings.OPENAI_API_KEY}'},
-                    json={'model': settings.OPENAI_MODEL, 'instructions': INSTRUCTIONS,
-                          'input': messages, 'tools': [t.definition() for t in TOOLS.values()],
-                          'max_output_tokens': 2000, 'store': False},
+                    json=self.request_body(messages),
                 )
                 response.raise_for_status()
                 data = response.json()
@@ -84,28 +91,117 @@ class OpenAIProvider:
             raise AIError('Não foi possível obter uma resposta do provedor de IA.') from exc
 
 
+    async def stream(self, messages, client):
+        try:
+            async with client.stream(
+                'POST', 'https://api.openai.com/v1/responses',
+                headers={'Authorization': f'Bearer {settings.OPENAI_API_KEY}'},
+                json={**self.request_body(messages), 'stream': True},
+            ) as response:
+                response.raise_for_status()
+                data = []
+                async for line in response.aiter_lines():
+                    if line.startswith('data:'):
+                        data.append(line[5:].lstrip(' '))
+                    elif not line and data:
+                        event = json.loads('\n'.join(data))
+                        data.clear()
+                        kind = event.get('type')
+                        if kind == 'response.output_text.delta':
+                            yield 'delta', event['delta']
+                        elif kind == 'response.completed':
+                            result = event['response']
+                            if result.get('status') != 'completed' or not isinstance(result.get('output'), list):
+                                break
+                            yield 'completed', result['output']
+                            return
+                        elif kind in ('error', 'response.failed', 'response.incomplete'):
+                            break
+        except httpx.TimeoutException as exc:
+            raise AIError('O provedor de IA excedeu o tempo limite.', 504) from exc
+        except (httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError) as exc:
+            raise AIError('Não foi possível obter uma resposta do provedor de IA.') from exc
+        raise AIError('O provedor retornou uma resposta incompleta.')
+
+
+def model_tool_result(result):
+    # The chart series belongs to the UI and can contain hundreds of data points.
+    result = {k: v for k, v in result.items() if k != 'id'}
+    if result['name'] == 'simulate_investment' and result['status'] == 'success':
+        return {**result, 'result': {k: v for k, v in result['result'].items() if k != 'balances'}}
+    return result
+
+
+def function_calls(output, results):
+    calls = [item for item in output if item.get('type') == 'function_call']
+    if len(results) + len(calls) > settings.AI_MAX_TOOL_CALLS:
+        raise AIError('Limite de chamadas de ferramentas atingido.', 422)
+    return calls
+
+
+def answer_text(output, results):
+    answer = '\n'.join(
+        part['text'] for item in output if item.get('type') == 'message'
+        for part in item.get('content', []) if part.get('type') == 'output_text'
+    ).strip()
+    if not answer:
+        raise AIError('O provedor de IA não retornou uma resposta textual.')
+    return answer + default_values_notice(results)
+
+
+def append_tool_result(call, messages, results):
+    result = execute_tool(call['name'], call['arguments'])
+    result = {**result, 'id': str(len(results) + 1)}
+    results.append(result)
+    messages.append({'type': 'function_call_output', 'call_id': call['call_id'],
+                     'output': json.dumps(model_tool_result(result), ensure_ascii=False, allow_nan=False)})
+    return result
+
+
 def run_chat(history, prompt, provider=None):
     provider = provider or OpenAIProvider()
     messages = list(history) + [{'role': 'user', 'content': prompt}]
     results = []
     for _ in range(settings.AI_MAX_ROUNDS):
-        response = provider.respond(messages)
-        output = response['output']
+        output = provider.respond(messages)['output']
         messages.extend(output)
-        calls = [item for item in output if item.get('type') == 'function_call']
+        calls = function_calls(output, results)
         if not calls:
-            answer = '\n'.join(
-                part['text'] for item in output if item.get('type') == 'message'
-                for part in item.get('content', []) if part.get('type') == 'output_text'
-            ).strip()
-            if not answer:
-                raise AIError('O provedor de IA não retornou uma resposta textual.')
-            return {'answer': answer + default_values_notice(results), 'tool_results': results}
-        if len(results) + len(calls) > settings.AI_MAX_TOOL_CALLS:
-            raise AIError('Limite de chamadas de ferramentas atingido.', 422)
+            return {'answer': answer_text(output, results), 'tool_results': results}
         for call in calls:
-            result = execute_tool(call['name'], call['arguments'])
-            results.append(result)
-            messages.append({'type': 'function_call_output', 'call_id': call['call_id'],
-                             'output': json.dumps(result, ensure_ascii=False, allow_nan=False)})
+            append_tool_result(call, messages, results)
+    raise AIError('Limite de etapas da IA atingido. Simplifique a solicitação.', 422)
+
+
+async def stream_chat(history, prompt, provider):
+    messages = [*history, {'role': 'user', 'content': prompt}]
+    results = []
+    async with httpx.AsyncClient(timeout=45) as client:
+        for _ in range(settings.AI_MAX_ROUNDS):
+            chunks = []
+            async with aclosing(provider.stream(messages, client)) as events:
+                async for kind, data in events:
+                    if kind == 'delta':
+                        chunks.append(data)
+                        yield {'type': 'answer_delta', 'text': data}
+                    else:
+                        output = data
+            messages.extend(output)
+            calls = function_calls(output, results)
+            if not calls:
+                answer = answer_text(output, results)
+                rendered = ''.join(chunks)
+                if answer.startswith(rendered):
+                    if suffix := answer[len(rendered):]:
+                        yield {'type': 'answer_delta', 'text': suffix}
+                else:
+                    yield {'type': 'answer_reset', 'text': answer}
+                yield {'type': 'complete', 'answer': answer, 'tool_results': results}
+                return
+            if chunks:
+                yield {'type': 'answer_reset', 'text': ''}
+            for call in calls:
+                # Keep calculations off the ASGI event loop.
+                result = await asyncio.to_thread(append_tool_result, call, messages, results)
+                yield {'type': 'tool_result', 'tool_result': result}
     raise AIError('Limite de etapas da IA atingido. Simplifique a solicitação.', 422)

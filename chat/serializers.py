@@ -5,6 +5,7 @@ from .models import Message
 class ChatInputSerializer(serializers.Serializer):
     prompt = serializers.CharField(max_length=8000, trim_whitespace=True)
     conversation_id = serializers.UUIDField(required=False)
+    client_turn_id = serializers.UUIDField(required=False)
 
 
 class MessageSerializer(serializers.ModelSerializer):
