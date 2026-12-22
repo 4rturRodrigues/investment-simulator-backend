@@ -2,7 +2,15 @@
 
 API Django + Django REST Framework para interpretar prompts com IA, validar e executar funções Python cadastradas e responder com texto e resultados estruturados. Integração OpenAI pela Responses API via HTTPX, isolada em `chat/services.py` para permitir outro provedor.
 
-O repositório ainda não possui funções de negócio preexistentes. Foi incluída `simulate_investment` como exemplo real de integração, com juros compostos, taxa anual efetiva e aportes no final de cada mês. Valores monetários são calculados com Decimal e retornados como strings com duas casas. A simulação não considera impostos, taxas ou inflação.
+O chat oferece três cálculos com juros compostos, taxa anual efetiva e aportes no fim do mês. Valores monetários são calculados com Decimal e retornados como strings com duas casas. A simulação não considera impostos, taxas ou inflação.
+
+| Ferramenta | Resultado |
+| --- | --- |
+| `simulate_investment` | Saldo final projetado para um prazo com aportes mensais |
+| `timeToGoal` | Primeiro mês em que o saldo atinge a meta, com aportes mensais ou em intervalos de vários meses. A busca cobre até 600 meses |
+| `contributionToGoal` | Aporte mensal necessário para atingir a meta ao fim do prazo, arredondado para cima ao centavo |
+
+Para dados omitidos, o chat aplica os padrões do simulador quando pertinentes ao cálculo. A rentabilidade efetiva anual padrão é de 10%. As funções de meta exigem o valor desejado. Quando um padrão é aplicado, o chat o informa na resposta e registra o campo em `tool_results[].result.defaults_used`. Os valores efetivos usados no cálculo ficam em `tool_results[].arguments`.
 
 ## Executar
 
