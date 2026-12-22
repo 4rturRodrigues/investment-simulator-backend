@@ -1,6 +1,8 @@
 import json
 from django.shortcuts import get_object_or_404
 from django.db import transaction
+from django.db.models import Max, OuterRef, Subquery
+from django.db.models.functions import Substr
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -22,6 +24,24 @@ class HealthView(APIView):
 class ToolsView(APIView):
     def get(self, request):
         return Response({'tools': [tool.definition() for tool in TOOLS.values()]})
+
+
+class ConversationListView(APIView):
+    def get(self, request):
+        first_prompt = Message.objects.filter(
+            conversation_id=OuterRef('pk'), role='user',
+        ).order_by('id').annotate(preview=Substr('content', 1, 80)).values('preview')[:1]
+        conversations = Conversation.objects.filter(user=request.user).annotate(
+            preview=Subquery(first_prompt),
+            last_message_at=Max('messages__created_at'),
+        ).order_by('-last_message_at', '-created_at', 'id')
+        return Response([
+            {
+                'conversation_id': str(conversation.id),
+                'title': (conversation.preview or '').split('\n\n', 1)[0] or 'Conversa',
+            }
+            for conversation in conversations
+        ])
 
 
 class ConversationView(APIView):
