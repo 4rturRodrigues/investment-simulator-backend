@@ -32,3 +32,8 @@ class ChatRequest(models.Model):
         constraints = [
             models.UniqueConstraint(fields=['user', 'client_turn_id'], name='chat_unique_client_turn'),
         ]
+
+
+class RateSnapshot(models.Model):
+    day = models.DateField(primary_key=True)
+    quotes = models.JSONField(default=dict)
