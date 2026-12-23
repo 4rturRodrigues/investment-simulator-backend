@@ -27,7 +27,11 @@ from rest_framework.throttling import SimpleRateThrottle, UserRateThrottle
 from rest_framework.views import APIView
 from .models import ChatRequest, Conversation, Message
 from .serializers import ChatInputSerializer, MessageSerializer
-from .services import AIError, OpenAIProvider, format_tool_results, run_chat, stream_chat, visible_answer
+from .services import (
+    AIError, format_tool_results, get_ai_provider, present_tool_result, run_chat, stream_chat,
+    visible_answer,
+)
+from .simulation_context import load_simulation_context, save_simulation_context
 from .tools import TOOLS
 
 
@@ -147,7 +151,14 @@ def save_turn(user_id, conversation, prompt, result, reservation):
     with transaction.atomic():
         if conversation is None:
             conversation = Conversation.objects.create(user_id=user_id)
-        Message.objects.create(conversation=conversation, role='user', content=prompt)
+        elif result.get('simulation_context'):
+            Conversation.objects.select_for_update().get(pk=conversation.pk)
+        user_message = Message.objects.create(conversation=conversation, role='user', content=prompt)
+        save_simulation_context(
+            conversation, user_message, result.get('simulation_context', {}),
+            base=result.get('simulation_base'), pending=result.get('pending_simulation', False),
+            new_scenario=result.get('new_scenario', False),
+        )
         assistant = Message.objects.create(conversation=conversation, role='assistant',
                                            content=result['answer'], tool_results=result['tool_results'])
         if reservation is not None:
@@ -181,23 +192,26 @@ class ChatStreamingResponse(StreamingHttpResponse):
 async def replay(assistant):
     yield line({'type': 'answer_delta', 'text': visible_answer(assistant.content, assistant.tool_results)})
     for result in assistant.tool_results:
-        yield line({'type': 'tool_result', 'tool_result': result})
+        yield line({'type': 'tool_result', 'tool_result': present_tool_result(result)})
     yield line({'type': 'done', 'conversation_id': str(assistant.conversation_id),
                 'turn_id': assistant.id})
 
 
-async def produce_events(queue, history, prompt, provider):
+async def produce_events(queue, history, prompt, provider, saved_context, conversation):
     try:
-        async with aclosing(stream_chat(history, prompt, provider)) as events:
+        events = stream_chat(
+            history, prompt, provider, saved_context=saved_context, conversation=conversation,
+        )
+        async with aclosing(events):
             async for event in events:
                 await queue.put(event)
     except Exception as exc:
         await queue.put(exc)
 
 
-async def stream_turn(user_id, conversation, prompt, history, provider, reservation):
+async def stream_turn(user_id, conversation, prompt, history, provider, reservation, saved_context=None):
     queue = asyncio.Queue(maxsize=1)
-    producer = asyncio.create_task(produce_events(queue, history, prompt, provider))
+    producer = asyncio.create_task(produce_events(queue, history, prompt, provider, saved_context, conversation))
     test_delay = settings.CHAT_STREAM_TEST_DELAY_MS / 1000
     try:
         yield line({'type': 'heartbeat'})
@@ -222,7 +236,9 @@ async def stream_turn(user_id, conversation, prompt, history, provider, reservat
                 reservation = None
                 yield line({'type': 'done', 'conversation_id': conversation_id, 'turn_id': turn_id})
                 return
-            if test_delay and event['type'] == 'answer_delta':
+            if event['type'] == 'tool_result':
+                yield line({**event, 'tool_result': present_tool_result(event['tool_result'])})
+            elif test_delay and event['type'] == 'answer_delta':
                 # Preserve whitespace and make even a single provider chunk visible in stages.
                 for text in re.findall(r'\S+\s*|\s+', event['text']):
                     await asyncio.sleep(min(test_delay, max(0, deadline - loop.time())))
@@ -254,9 +270,20 @@ class ChatView(ChatAPIView):
         data = serializer.validated_data
         conversation = None
         history = []
+        saved_context = {}
         if 'conversation_id' in data:
             conversation = get_object_or_404(Conversation, pk=data['conversation_id'], user=request.user)
             recent = list(conversation.messages.order_by('-id')[:20])
+            if recent:
+                saved_context = load_simulation_context(conversation, recent[0].id)
+                # Old turns have no structured record. Only user messages can supply those inputs.
+                legacy = conversation.messages.filter(
+                    role='user', id__lt=recent[-1].id, simulation_context__isnull=True,
+                )
+                first_scenario = conversation.simulation_context.order_by('message_id').values('message_id')[:1]
+                if saved_context:
+                    legacy = legacy.filter(id__lt=Subquery(first_scenario))
+                history.extend(legacy.values('role', 'content'))
             for message in reversed(recent):
                 content = message.content
                 if message.role == 'assistant':
@@ -279,21 +306,28 @@ class ChatView(ChatAPIView):
                 return ChatStreamingResponse(replay(assistant))
             return Response({'conversation_id': str(assistant.conversation_id),
                              'answer': visible_answer(assistant.content, assistant.tool_results),
-                             'tool_results': assistant.tool_results})
+                             'tool_results': [present_tool_result(item) for item in assistant.tool_results]})
 
         # The streaming iterator owns the reservation once the response is returned.
         handed_off = False
         try:
             if streaming:
-                provider = OpenAIProvider()
+                provider = get_ai_provider()
                 response = ChatStreamingResponse(stream_turn(
-                    request.user.pk, conversation, data['prompt'], history, provider, reservation,
+                    request.user.pk, conversation, data['prompt'], history, provider, reservation, saved_context,
                 ))
                 handed_off = True
                 return response
-            result = run_chat(history, data['prompt'])
+            context = {'saved_context': saved_context}
+            if conversation is not None:
+                context['conversation'] = conversation
+            result = run_chat(history, data['prompt'], **context)
             conversation_id, _ = save_turn(request.user.pk, conversation, data['prompt'], result, reservation)
-            return Response({'conversation_id': conversation_id, **result})
+            return Response({
+                'conversation_id': conversation_id,
+                'answer': result['answer'],
+                'tool_results': [present_tool_result(item) for item in result['tool_results']],
+            })
         except AIError as exc:
             return Response({'error': {'code': 'ai_error', 'message': str(exc)}}, status=exc.status_code)
         finally:

@@ -37,3 +37,21 @@ class ChatRequest(models.Model):
 class RateSnapshot(models.Model):
     day = models.DateField(primary_key=True)
     quotes = models.JSONField(default=dict)
+
+
+class SimulationContext(models.Model):
+    conversation = models.ForeignKey(Conversation, on_delete=models.CASCADE,
+                                     related_name='simulation_context')
+    message = models.OneToOneField(Message, on_delete=models.CASCADE,
+                                   related_name='simulation_context')
+    initial_amount = models.FloatField(null=True)
+    contribution_amount = models.FloatField(null=True)
+    contribution_interval_months = models.PositiveSmallIntegerField(null=True)
+    annual_rate = models.FloatField(null=True)
+    months = models.PositiveSmallIntegerField(null=True)
+    goal_amount = models.FloatField(null=True)
+    monthly_income = models.FloatField(null=True)
+    pending = models.BooleanField(default=False)
+
+    class Meta:
+        indexes = [models.Index(fields=['conversation', '-message'])]

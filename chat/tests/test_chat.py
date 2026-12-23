@@ -3,9 +3,10 @@ import json
 from unittest.mock import Mock, patch
 import httpx
 from django.contrib.auth import get_user_model
+from django.core.cache import cache
 from django.test import SimpleTestCase, override_settings
 from rest_framework.test import APITestCase, APITransactionTestCase
-from chat.models import Conversation, Message
+from chat.models import Conversation, Message, SimulationContext
 from chat.services import AIError, OpenAIProvider, run_chat, stream_chat
 from chat.tools import execute_tool
 from chat.views import stream_turn
@@ -51,10 +52,10 @@ class ToolTests(SimpleTestCase):
 
     def test_time_to_goal_for_the_chat_examples(self):
         cases = [
-            (1000000, 0, 100, 1, None, 553, '1000971.77'),
-            (500000, 0, 700, 3, None, 366, '502235.94'),
+            (1000000, 0, 100, 1, 10, 553, '1000971.77'),
+            (500000, 0, 700, 3, 10, 366, '502235.94'),
             (1500000, 0, 800, 1, 12, 311, '1505869.35'),
-            (750000, 12000, 500, 1, None, 301, '753133.04'),
+            (750000, 12000, 500, 1, 10, 301, '753133.04'),
         ]
         for goal, initial, amount, interval, rate, months, balance in cases:
             with self.subTest(goal=goal, interval=interval):
@@ -74,6 +75,7 @@ class ToolTests(SimpleTestCase):
         }))['result']
         self.assertEqual(result['months'], 6)
         self.assertEqual(result['final_amount'], '1400.00')
+        self.assertEqual(result['balances'], ['0.00'] * 3 + ['700.00'] * 3 + ['1400.00'])
         self.assertNotIn('defaults_used', result)
 
     def test_time_to_goal_before_the_next_contribution(self):
@@ -91,6 +93,7 @@ class ToolTests(SimpleTestCase):
         self.assertFalse(result['reached'])
         self.assertIsNone(result['months'])
         self.assertEqual(result['searched_months'], 600)
+        self.assertEqual(result['balances'], ['1000.00'] * 601)
 
     def test_time_to_goal_includes_both_endpoints_of_the_projection(self):
         for initial_amount, expected_month in [(600, 0), (0, 600)]:
@@ -105,10 +108,10 @@ class ToolTests(SimpleTestCase):
 
     def test_contribution_to_goal_for_the_chat_examples(self):
         cases = [
-            (1000000, 0, 120, None, '5003.41'),
-            (1200000, 0, 96, None, '8367.50'),
+            (1000000, 0, 120, 10, '5003.41'),
+            (1200000, 0, 96, 10, '8367.50'),
             (1500000, 0, 144, 15, '4039.40'),
-            (1000000, 30000, 120, None, '4614.08'),
+            (1000000, 30000, 120, 10, '4614.08'),
         ]
         for goal, initial, months, rate, contribution in cases:
             with self.subTest(goal=goal, initial=initial):
@@ -125,6 +128,7 @@ class ToolTests(SimpleTestCase):
             'goal_amount': 100, 'initial_amount': 0, 'annual_rate': 0, 'months': 3,
         }))['result']
         self.assertEqual(result['monthly_contribution'], '33.34')
+        self.assertEqual(result['balances'], ['0.00', '33.34', '66.68', '100.02'])
 
     def test_contribution_to_goal_can_be_zero(self):
         result = execute_tool('contributionToGoal', json.dumps({
@@ -132,7 +136,11 @@ class ToolTests(SimpleTestCase):
         }))['result']
         self.assertEqual(result['monthly_contribution'], '0.00')
 
-    def test_backend_reports_only_defaults_actually_used(self):
+    @patch('chat.rates.daily_quotes', return_value={
+        'Selic': {'rate': '13.75', 'observed': '2026-12-21'},
+        'CDI': {'rate': '13.65', 'observed': '2026-12-18'},
+    })
+    def test_backend_uses_market_rates_only_when_the_user_omits_the_rate(self, quotes):
         cases = {
             'simulate_investment': {
                 'initial_amount': 1000, 'monthly_contribution': 100, 'months': 12,
@@ -149,20 +157,61 @@ class ToolTests(SimpleTestCase):
             for supplied_rate in (None, 0):
                 with self.subTest(tool=name, supplied_rate=supplied_rate):
                     provider = Mock()
+                    labels = {'scenario_title': '  Com aportes mensais  '} if name == 'simulate_investment' else {}
                     provider.respond.side_effect = [
-                        call({**arguments, 'annual_rate': supplied_rate}, name=name), final(),
+                        call({**arguments, **labels, 'annual_rate': supplied_rate}, name=name), final(),
                     ]
                     result = run_chat([], 'Calcule a simulação.', provider)
                     tool_result = result['tool_results'][0]
                     self.assertEqual(tool_result['status'], 'success')
+                    if labels:
+                        self.assertTrue(all(
+                            item['result']['scenario_title'] == 'Com aportes mensais'
+                            for item in result['tool_results']
+                        ))
                     if supplied_rate is None:
-                        self.assertEqual(tool_result['result']['defaults_used'], {'annual_rate': 10})
-                        self.assertEqual(tool_result['arguments'], {**arguments, 'annual_rate': 10})
-                        self.assertIn('rentabilidade anual efetiva de 10% ao ano', result['answer'])
+                        scenarios = result['tool_results']
+                        self.assertEqual([item['arguments']['annual_rate'] for item in scenarios],
+                                         [13.75, 13.65])
+                        self.assertEqual([item['result']['rate_reference']['name'] for item in scenarios],
+                                         ['Selic', 'CDI'])
+                        self.assertNotIn('annual_rate', result['simulation_context'])
+                        self.assertIn('Banco Central do Brasil', result['answer'])
+                        self.assertIn('Selic de 13,75% ao ano, observada em 21/12/2026', result['answer'])
+                        self.assertIn('CDI de 13,65% ao ano, observada em 18/12/2026', result['answer'])
+                        self.assertIn('escolher outra rentabilidade', result['answer'])
                     else:
                         self.assertNotIn('defaults_used', tool_result['result'])
                         self.assertEqual(tool_result['arguments'], {**arguments, 'annual_rate': 0})
                         self.assertEqual(result['answer'], 'Resultado explicado.')
+
+        self.assertEqual(quotes.call_count, len(cases))
+
+    def test_monthly_income_capital_uses_effective_monthly_interest_and_rounds_up(self):
+        result = execute_tool('capitalForMonthlyIncome', json.dumps({
+            'monthly_income': 1000, 'annual_rate': 12,
+        }))['result']
+        self.assertEqual(result['required_capital'], '105387.49')
+
+    @patch('chat.rates.daily_quotes', return_value={})
+    def test_unavailable_market_rates_requests_a_rate(self, quotes):
+        provider = Mock()
+        provider.respond.side_effect = [
+            call({'monthly_income': 1000, 'annual_rate': None}, 'capitalForMonthlyIncome'),
+            final(),
+        ]
+        result = run_chat([], 'Quanto preciso para ganhar mil reais ao mês?', provider)
+        self.assertEqual(result['tool_results'][0]['code'], 'rates_unavailable')
+        self.assertIn('indisponíveis', result['answer'])
+        self.assertIn('informar uma rentabilidade anual', result['answer'])
+
+    def test_monthly_income_is_not_possible_at_nonpositive_rates(self):
+        for rate in (0, -5):
+            with self.subTest(rate=rate):
+                result = execute_tool('capitalForMonthlyIncome', json.dumps({
+                    'monthly_income': 1000, 'annual_rate': rate,
+                }))['result']
+                self.assertIsNone(result['required_capital'])
 
     def test_goal_tools_reject_invalid_or_missing_required_parameters(self):
         cases = [
@@ -205,10 +254,27 @@ class ToolTests(SimpleTestCase):
         tool_output = next(m for m in messages if m.get('type') == 'function_call_output')
         self.assertEqual(json.loads(tool_output['output'])['result']['final_amount'], '2200.00')
 
-    def test_clarification_needs_no_tools(self):
+    def test_clarification_uses_the_user_messages_without_legacy_client_defaults(self):
         provider = Mock()
-        provider.respond.return_value = final('Qual a taxa anual?')
-        self.assertEqual(run_chat([], 'Simule', provider)['tool_results'], [])
+        provider.respond.return_value = final('Qual o investimento inicial e o aporte mensal?')
+        legacy_defaults = (
+            '\n\nResponda em português do Brasil. Para simulações solicitadas, se algum parâmetro '
+            'estiver ausente neste pedido e no contexto anterior, use os valores padrão que escolhi: '
+            'R$ 1000 de investimento inicial, R$ 100 de aporte mensal, '
+            '120 meses e taxa efetiva anual de 12%.'
+        )
+        previous = 'Quero simular um investimento.'
+        prompt = 'Simule por 4 anos.'
+        result = run_chat(
+            [{'role': 'user', 'content': previous + legacy_defaults}],
+            prompt + legacy_defaults,
+            provider,
+        )
+        self.assertEqual(provider.respond.call_args.args[0][:2], [
+            {'role': 'user', 'content': previous}, {'role': 'user', 'content': prompt},
+        ])
+        self.assertEqual(result['answer'], 'Qual o investimento inicial e o aporte mensal?')
+        self.assertEqual(result['tool_results'], [])
 
     def test_raw_result_is_replaced_with_formatted_calculation(self):
         provider = Mock()
@@ -266,7 +332,8 @@ class ChatAPITests(APITestCase):
         response = self.client.get('/api/tools/')
         self.assertEqual(response.status_code, 200)
         definitions = {tool['name']: tool for tool in response.data['tools']}
-        self.assertEqual(set(definitions), {'simulate_investment', 'timeToGoal', 'contributionToGoal'})
+        self.assertEqual(set(definitions), {'simulate_investment', 'timeToGoal', 'contributionToGoal',
+                                            'capitalForMonthlyIncome'})
         for name, definition in definitions.items():
             with self.subTest(tool=name):
                 self.assertTrue(definition['strict'])
@@ -286,12 +353,177 @@ class ChatAPITests(APITestCase):
         self.assertEqual(Message.objects.count(), 4)
         self.assertEqual(len(self.client.get(f'/api/conversations/{conversation_id}/').data['messages']), 4)
 
+    @patch('chat.rates.daily_quotes')
+    @patch('chat.services.get_ai_provider')
+    def test_follow_up_uses_latest_saved_field_and_falls_back_per_field(self, get_provider, quotes):
+        inputs = {'initial_amount': 1000, 'monthly_contribution': 100, 'annual_rate': 8, 'months': 12}
+        get_provider.return_value.respond.side_effect = [
+            call(inputs), final(),
+            call({'annual_rate': 0}, name='remember_simulation_inputs'), final('Taxa atualizada.'),
+            call({'months': 24}), final(),
+        ]
+        first = self.client.post('/api/chat/', {
+            'prompt': 'Simule R$ 1.000, R$ 100 mensais, 8% ao ano e 12 meses.',
+        })
+        self.assertEqual(first.status_code, 200)
+        conversation_id = first.data['conversation_id']
+        updated = self.client.post('/api/chat/', {
+            'conversation_id': conversation_id, 'prompt': 'A taxa correta é 0% ao ano.',
+        })
+        self.assertEqual(updated.status_code, 200)
+        self.assertEqual(updated.data['tool_results'], [])
+        conversation = Conversation.objects.get(pk=conversation_id)
+        for _ in range(20):
+            Message.objects.create(conversation=conversation, role='user', content='Outra pergunta')
+        response = self.client.post('/api/chat/', {
+            'conversation_id': conversation_id, 'prompt': 'E se eu investir por 24 meses?',
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['tool_results'][0]['arguments'], {**inputs, 'annual_rate': 0, 'months': 24})
+        self.assertEqual(response.data['tool_results'][0]['result']['final_amount'], '3400.00')
+        latest = conversation.simulation_context.latest('message_id')
+        self.assertEqual(latest.months, 24)
+        self.assertEqual(latest.annual_rate, 0)
+        self.assertEqual(latest.initial_amount, 1000)
+        self.assertEqual(latest.contribution_amount, 100)
+        quotes.assert_not_called()
+
+    @patch('chat.services.get_ai_provider')
+    def test_alternatives_create_snapshots_and_clarifications_fill_pending_rows(self, get_provider):
+        self.addCleanup(cache.clear)
+        get_provider.return_value.respond.side_effect = [
+            call({'initial_amount': 100000, 'months': 60, 'annual_rate': 12}), final(),
+            call({'monthly_contribution': 2000, 'new_scenario': True}), final(),
+            call({'annual_rate': 15, 'annual_rate_source': 'user_request'}), final(),
+            call({'annual_rate': 15, 'annual_rate_source': 'user_request'}), final(),
+            final('Olá.'),
+        ]
+        conversation_id = None
+        for prompt in (
+            'Quero investir 100 mil durante 5 anos com 12% ao ano.',
+            'E se eu tiver um aporte mensal de 2 mil?',
+            'Me mostre agora com rentabilidade de 15% ao ano.',
+            'Refaça com 15%.',
+            'Obrigado.',
+        ):
+            data = {'prompt': prompt}
+            if conversation_id:
+                data['conversation_id'] = conversation_id
+            response = self.client.post('/api/chat/', data)
+            self.assertEqual(response.status_code, 200)
+            conversation_id = response.data['conversation_id']
+
+        rows = SimulationContext.objects.filter(conversation_id=conversation_id).order_by('message_id')
+        self.assertEqual(list(rows.values_list(
+            'initial_amount', 'months', 'annual_rate', 'contribution_amount', 'contribution_interval_months',
+        )), [
+            (100000, 60, 12, None, None),
+            (100000, 60, 12, 2000, 1),
+            (100000, 60, 15, 2000, 1),
+        ])
+        get_provider.return_value.respond.side_effect = [
+            call({'initial_amount': 1000, 'months': 12, 'annual_rate': 12}), final(),
+            call({'monthly_contribution': 100, 'new_scenario': False}), final(),
+        ]
+        first = self.client.post('/api/chat/', {'prompt': 'Simule 1000 por 12 meses a 12%.'})
+        response = self.client.post('/api/chat/', {
+            'prompt': 'O aporte mensal é 100.', 'conversation_id': first.data['conversation_id'],
+        })
+        self.assertEqual(response.status_code, 200)
+        row = SimulationContext.objects.get(conversation_id=first.data['conversation_id'])
+        self.assertEqual(row.contribution_amount, 100)
+        self.assertFalse(row.pending)
+
+    @patch('chat.rates.daily_quotes')
+    @patch('chat.services.get_ai_provider')
+    def test_goal_uses_latest_rate_unless_user_selects_another(self, get_provider, quotes):
+        self.addCleanup(cache.clear)
+        conversation = Conversation.objects.create(user=self.user)
+        for rate in (12, 15):
+            message = Message.objects.create(conversation=conversation, role='user', content=f'Taxa de {rate}%.')
+            SimulationContext.objects.create(
+                conversation=conversation, message=message, initial_amount=100000,
+                contribution_amount=2000, contribution_interval_months=1, annual_rate=rate, months=60,
+            )
+        goal = {'goal_amount': 1000000, 'months': 120, 'annual_rate': 12}
+        get_provider.return_value.respond.side_effect = [
+            call(goal, name='contributionToGoal'), final(),
+            call({**goal, 'annual_rate_source': 'user_request'}, name='contributionToGoal'), final(),
+        ]
+        for prompt, expected_rate in (
+            ('Quanto preciso investir mensalmente para atingir 1kk em dez anos?', 15),
+            ('Agora use 12% ao ano para essa meta.', 12),
+        ):
+            result = self.client.post('/api/chat/', {
+                'conversation_id': str(conversation.pk), 'prompt': prompt,
+            })
+            self.assertEqual(result.status_code, 200)
+            self.assertEqual(result.data['tool_results'][0]['arguments'], {
+                **goal, 'annual_rate': expected_rate, 'initial_amount': 100000,
+            })
+            self.assertEqual(conversation.simulation_context.latest('message_id').annual_rate, expected_rate)
+        quotes.assert_not_called()
+
+    @patch('chat.services.get_ai_provider')
+    def test_recent_investments_defaults_to_five_complete_projections(self, get_provider):
+        self.addCleanup(cache.clear)
+        conversation = Conversation.objects.create(user=self.user)
+        for rate in range(1, 8):
+            message = Message.objects.create(conversation=conversation, role='user', content='Simule')
+            SimulationContext.objects.create(
+                conversation=conversation, message=message, initial_amount=1000, contribution_amount=100,
+                contribution_interval_months=1, annual_rate=rate, months=12 if rate != 7 else None,
+            )
+        get_provider.return_value.respond.side_effect = [
+            call({'count': None}, name='show_recent_investments'), final(),
+            call({'count': 2}, name='show_recent_investments'), final(),
+        ]
+        for count, rates in (('', [6, 5, 4, 3, 2]), (' dois', [6, 5])):
+            response = self.client.post('/api/chat/', {
+                'prompt': f'Mostre gráficos separados dos últimos{count} investimentos.',
+                'conversation_id': str(conversation.pk),
+            })
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual([item['arguments']['annual_rate'] for item in response.data['tool_results']], rates)
+        self.assertEqual(conversation.simulation_context.count(), 7)
+
+    @patch('chat.rates.daily_quotes')
+    def test_missing_amounts_and_duration_are_requested_before_looking_up_rates(self, quotes):
+        provider = Mock(respond=Mock(side_effect=[call({'annual_rate': None}), final()]))
+        result = run_chat([], 'Quero simular um investimento.', provider)
+        self.assertEqual(result['tool_results'], [])
+        self.assertEqual(result['answer'],
+                         'Para fazer o cálculo, informe investimento inicial, aporte mensal e tempo de investimento.')
+        quotes.assert_not_called()
+
     def test_other_users_cannot_access_conversation(self):
         other = get_user_model().objects.create_user(username='bob')
         conversation = Conversation.objects.create(user=other)
         self.assertEqual(self.client.get(f'/api/conversations/{conversation.id}/').status_code, 404)
         self.assertEqual(self.client.post('/api/chat/', {
             'prompt': 'oi', 'conversation_id': str(conversation.id)}).status_code, 404)
+
+    @patch('chat.views.run_chat')
+    def test_chat_and_history_publish_labels_without_internal_reference_data(self, run):
+        previous = run_chat([], 'Simule', Mock(respond=Mock(side_effect=[call(), final()])))
+        values = previous['tool_results'][0]['result']
+        values['scenario_title'] = 'Com aportes mensais'
+        values['rate_reference'] = {'name': 'Selic', 'observed': '2026-12-21'}
+        run.return_value = previous
+
+        response = self.client.post('/api/chat/', {'prompt': 'Simule'})
+        self.assertEqual(response.status_code, 200)
+        conversation_id = response.data['conversation_id']
+        history = self.client.get(f'/api/conversations/{conversation_id}/').data['messages'][-1]
+        result = response.data['tool_results'][0]
+        self.assertEqual(history['tool_results'][0], result)
+        self.assertEqual(result['presentation'], {
+            'label': 'Com aportes mensais · Selic',
+            'comparison_label': 'Selic',
+        })
+        self.assertNotIn('rate_reference', result['result'])
+        self.assertNotIn('scenario_title', result['result'])
+        self.assertIn('rate_reference', Message.objects.get(role='assistant').tool_results[0]['result'])
 
     @patch('chat.views.run_chat')
     def test_saved_json_is_formatted_in_history_and_follow_up(self, run):
@@ -313,6 +545,34 @@ class ChatAPITests(APITestCase):
 
 
 class StreamPacingTests(SimpleTestCase):
+    @override_settings(AI_MAX_TOOL_CALLS=1)
+    @patch('chat.rates.daily_quotes', return_value={
+        'Selic': {'rate': '13.75', 'observed': '2026-12-21'},
+        'CDI': {'rate': '13.65', 'observed': '2026-12-21'},
+    })
+    def test_one_monthly_income_call_streams_both_market_scenarios(self, quotes):
+        provider = Mock()
+
+        async def provider_stream(messages, client):
+            if messages[-1].get('role') == 'user':
+                yield 'completed', call(
+                    {'monthly_income': 1000, 'annual_rate': None}, 'capitalForMonthlyIncome',
+                )['output']
+            else:
+                yield 'completed', final()['output']
+
+        async def collect():
+            return [event async for event in stream_chat([], 'Quanto investir?', provider)]
+
+        provider.stream = provider_stream
+        events = asyncio.run(collect())
+        scenarios = [event['tool_result'] for event in events if event['type'] == 'tool_result']
+        self.assertEqual([item['id'] for item in scenarios], ['1', '2'])
+        self.assertEqual(events[-1]['tool_results'], scenarios)
+        self.assertIn('Com Selic (13,75% ao ano)', events[-1]['answer'])
+        self.assertIn('Com CDI (13,65% ao ano)', events[-1]['answer'])
+        quotes.assert_called_once()
+
     def test_json_split_across_deltas_never_reaches_chat(self):
         chunks = ['Resultado anterior: ', '`', '``json\n[', '{"final_amount": "2200.00"}]', '\n```']
 
@@ -334,7 +594,7 @@ class StreamPacingTests(SimpleTestCase):
     def test_optional_delay_splits_text_without_changing_the_saved_answer(self):
         answer = 'Projeção pronta.\nConfira o gráfico.'
 
-        async def provider_events(*args):
+        async def provider_events(*args, **kwargs):
             yield {'type': 'answer_delta', 'text': answer}
             yield {'type': 'complete', 'answer': answer, 'tool_results': []}
 
@@ -359,7 +619,8 @@ class StreamPacingTests(SimpleTestCase):
                 self.assertEqual(save.call_args.args[3]['answer'], answer)
 
 
-@override_settings(OPENAI_API_KEY='test-key', ALLOWED_HOSTS=['localhost'], CHAT_STREAM_TEST_DELAY_MS=0)
+@override_settings(AI_PROVIDER='openai', OPENAI_API_KEY='test-key',
+                   ALLOWED_HOSTS=['localhost'], CHAT_STREAM_TEST_DELAY_MS=0)
 class StreamingChatTests(APITransactionTestCase):
     def setUp(self):
         from rest_framework.authtoken.models import Token
@@ -480,7 +741,7 @@ class BrowserChatTests(APITestCase):
                             HTTP_X_CSRFTOKEN=session.data['csrf_token'])
         self.assertEqual(turn.status_code, 200)
         self.assertEqual(turn.data['answer'], 'Resposta da IA.')
-        run.assert_called_once_with([], 'Olá')
+        run.assert_called_once_with([], 'Olá', saved_context={})
         conversation_id = turn.data['conversation_id']
         self.assertEqual(browser.get('/api/conversations/').data[0]['conversation_id'], conversation_id)
         self.assertTrue(browser.get('/api/chat/session/').data['authenticated'])

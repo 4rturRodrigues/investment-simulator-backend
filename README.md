@@ -2,15 +2,18 @@
 
 API Django + Django REST Framework para interpretar prompts com IA, validar e executar funções Python cadastradas e responder com texto e resultados estruturados. Integração OpenAI pela Responses API via HTTPX, isolada em `chat/services.py` para permitir outro provedor.
 
-O chat oferece três cálculos com juros compostos, taxa anual efetiva e aportes no fim do mês. Valores monetários são calculados com Decimal e retornados como strings com duas casas. A simulação não considera impostos, taxas ou inflação.
+O chat oferece quatro cálculos com juros compostos, taxa anual efetiva e aportes no fim do mês. Valores monetários são calculados com Decimal e retornados como strings com duas casas. A simulação não considera impostos, taxas ou inflação.
 
 | Ferramenta | Resultado |
 | --- | --- |
 | `simulate_investment` | Saldo final projetado para um prazo com aportes mensais |
 | `timeToGoal` | Primeiro mês em que o saldo atinge a meta, com aportes mensais ou em intervalos de vários meses. A busca cobre até 600 meses |
 | `contributionToGoal` | Aporte mensal necessário para atingir a meta ao fim do prazo, arredondado para cima ao centavo |
+| `capitalForMonthlyIncome` | Capital necessário para obter uma renda mensal bruta preservando o principal nominal, arredondado para cima ao centavo |
 
-Para dados omitidos, o chat aplica os padrões do simulador quando pertinentes ao cálculo. A rentabilidade efetiva anual padrão é de 10%. As funções de meta exigem o valor desejado. Quando um padrão é aplicado, o chat o informa na resposta e registra o campo em `tool_results[].result.defaults_used`. Os valores efetivos usados no cálculo ficam em `tool_results[].arguments`.
+Quando o usuário omite a rentabilidade, o servidor usa a taxa mais recente salva para a conversa. Se nenhuma taxa informada estiver disponível, a ferramenta calcula um cenário para cada referência disponível entre Selic e CDI. A taxa efetivamente aplicada fica em `tool_results[].arguments.annual_rate`. O campo `tool_results[].result.rate_reference` registra a referência, a fonte e a data da observação. Uma taxa explícita gera um único cenário.
+
+O chat pede os demais dados obrigatórios quando eles não aparecem nas mensagens do usuário. Pode sugerir valores para completar a simulação e só os aplica depois que o usuário confirmar.
 
 ## Executar
 
@@ -31,6 +34,8 @@ Para observar o texto chegando em etapas no chat local, configure
 `CHAT_STREAM_TEST_DELAY_MS=150` no `.env` com `DJANGO_DEBUG=True` e reinicie o Uvicorn.
 O backend divide os eventos de texto dos novos turnos em trechos menores e aplica
 esse intervalo em milissegundos. Use `0` para testar a cadência original do provedor.
+
+O backend consulta as referências uma vez por dia no primeiro pedido elegível e reutiliza a última observação disponível se a consulta falhar. O chat identifica a Selic e o CDI como referências do Banco Central, exibe suas datas e oferece a opção de escolher outra taxa. Se ambas estiverem indisponíveis, o chat solicita uma rentabilidade. Para atualizar os dados antes do primeiro pedido, agende `python manage.py refresh_rates` uma vez ao dia no ambiente do backend.
 
 O frontend abre uma sessão de visitante automaticamente no primeiro envio. O histórico usa o cookie de sessão do Django e os POSTs do navegador usam proteção CSRF. Clientes externos podem usar `Authorization: Token ...` com um usuário e token provisionados pelo Django. O limite padrão agregado de visitantes é de 120 requisições de sessão ou chat por minuto por endereço IP visto pelo Django. Configure `CHAT_GUEST_RATE` conforme o tráfego e a topologia do proxy. Em produção, use HTTPS, servidor ASGI, `DJANGO_DEBUG=False`, chave secreta própria e hosts/origens explícitos. O modo WSGI entrega a resposta JSON completa. Em produção, encaminhe a rota de chat sem buffering e configure o timeout total do proxy para comportar os 240 segundos da execução.
 
@@ -96,3 +101,20 @@ DJANGO_DEBUG=True python manage.py test
 Os testes substituem o provedor: não utilizam chave, rede ou créditos da OpenAI.
 
 Referências: [Function calling](https://developers.openai.com/api/docs/guides/function-calling) e [Django deployment checklist](https://docs.djangoproject.com/en/5.2/howto/deployment/checklist/).
+
+### Histórico de cenários
+
+`SimulationContext` guarda uma cópia dos parâmetros vigentes por cenário. Uma resposta
+que só preenche campos ausentes de um cenário pendente atualiza esse registro. Uma
+alternativa explícita ou uma mudança em um valor definido cria outro registro quando
+os parâmetros mudam. Pedidos sem mudança e consultas ao histórico não criam registros.
+
+Duplicamos os valores herdados nas colunas do cenário novo. Essa decisão mantém cada
+cenário consultável em uma linha, sem chaves estrangeiras entre cenários e sem junções
+para reconstruir os parâmetros de uma projeção histórica. O custo é a repetição de
+alguns valores entre cenários.
+
+Quando o usuário pede para mostrar investimentos anteriores sem dizer quantos, o
+chat busca até cinco projeções simuláveis da conversa, da mais recente para a mais
+antiga. A interface reúne as séries em um gráfico quando o usuário pede um gráfico
+comparativo e exibe os gráficos individualmente quando ele pede gráficos separados.

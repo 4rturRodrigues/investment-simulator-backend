@@ -48,6 +48,9 @@ REST_FRAMEWORK = {
 }
 OPENAI_API_KEY = os.getenv('OPENAI_API_KEY', '')
 OPENAI_MODEL = os.getenv('OPENAI_MODEL', 'gpt-4.1-mini')
+AI_PROVIDER = os.getenv('AI_PROVIDER', 'openai').strip().lower()
+GEMINI_API_KEY = os.getenv('GEMINI_API_KEY', '').strip()
+GEMINI_MODEL = os.getenv('GEMINI_MODEL', 'gemini-3.5-flash-lite').strip()
 AI_MAX_ROUNDS = int(os.getenv('AI_MAX_ROUNDS', '5'))
 AI_MAX_TOOL_CALLS = int(os.getenv('AI_MAX_TOOL_CALLS', '10'))
 CHAT_STREAM_TEST_DELAY_MS = max(0, int(os.getenv('CHAT_STREAM_TEST_DELAY_MS', '0'))) if DEBUG else 0
