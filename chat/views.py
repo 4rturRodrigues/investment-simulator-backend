@@ -1,11 +1,13 @@
 import asyncio
 import json
 import logging
+import re
 from contextlib import aclosing
 from datetime import timedelta
 from uuid import uuid4
 
 from asgiref.sync import sync_to_async
+from django.conf import settings
 from django.contrib.auth import get_user_model, login
 from django.core.handlers.asgi import ASGIRequest
 from django.db import transaction
@@ -196,6 +198,7 @@ async def produce_events(queue, history, prompt, provider):
 async def stream_turn(user_id, conversation, prompt, history, provider, reservation):
     queue = asyncio.Queue(maxsize=1)
     producer = asyncio.create_task(produce_events(queue, history, prompt, provider))
+    test_delay = settings.CHAT_STREAM_TEST_DELAY_MS / 1000
     try:
         yield line({'type': 'heartbeat'})
         loop = asyncio.get_running_loop()
@@ -219,7 +222,15 @@ async def stream_turn(user_id, conversation, prompt, history, provider, reservat
                 reservation = None
                 yield line({'type': 'done', 'conversation_id': conversation_id, 'turn_id': turn_id})
                 return
-            yield line(event)
+            if test_delay and event['type'] == 'answer_delta':
+                # Preserve whitespace and make even a single provider chunk visible in stages.
+                for text in re.findall(r'\S+\s*|\s+', event['text']):
+                    await asyncio.sleep(min(test_delay, max(0, deadline - loop.time())))
+                    if loop.time() >= deadline:
+                        raise AIError('A resposta excedeu o tempo limite.', 504)
+                    yield line({'type': 'answer_delta', 'text': text})
+            else:
+                yield line(event)
     except AIError as exc:
         yield line({'type': 'error', 'code': 'ai_error', 'message': str(exc)})
     except Exception:

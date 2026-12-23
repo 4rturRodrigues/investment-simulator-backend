@@ -27,6 +27,11 @@ python manage.py migrate
 uvicorn config.asgi:application --host 127.0.0.1 --port 8000
 ```
 
+Para observar o texto chegando em etapas no chat local, configure
+`CHAT_STREAM_TEST_DELAY_MS=150` no `.env` com `DJANGO_DEBUG=True` e reinicie o Uvicorn.
+O backend divide os eventos de texto dos novos turnos em trechos menores e aplica
+esse intervalo em milissegundos. Use `0` para testar a cadência original do provedor.
+
 O frontend abre uma sessão de visitante automaticamente no primeiro envio. O histórico usa o cookie de sessão do Django e os POSTs do navegador usam proteção CSRF. Clientes externos podem usar `Authorization: Token ...` com um usuário e token provisionados pelo Django. O limite padrão agregado de visitantes é de 120 requisições de sessão ou chat por minuto por endereço IP visto pelo Django. Configure `CHAT_GUEST_RATE` conforme o tráfego e a topologia do proxy. Em produção, use HTTPS, servidor ASGI, `DJANGO_DEBUG=False`, chave secreta própria e hosts/origens explícitos. O modo WSGI entrega a resposta JSON completa. Em produção, encaminhe a rota de chat sem buffering e configure o timeout total do proxy para comportar os 240 segundos da execução.
 
 ## Rotas

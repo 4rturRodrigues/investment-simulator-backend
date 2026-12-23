@@ -8,6 +8,7 @@ from rest_framework.test import APITestCase, APITransactionTestCase
 from chat.models import Conversation, Message
 from chat.services import AIError, OpenAIProvider, run_chat
 from chat.tools import execute_tool
+from chat.views import stream_turn
 
 
 def final(text='Resultado explicado.'):
@@ -291,7 +292,36 @@ class ChatAPITests(APITestCase):
         self.assertEqual(Message.objects.count(), 0)
 
 
-@override_settings(OPENAI_API_KEY='test-key', ALLOWED_HOSTS=['localhost'])
+class StreamPacingTests(SimpleTestCase):
+    def test_optional_delay_splits_text_without_changing_the_saved_answer(self):
+        answer = 'Projeção pronta.\nConfira o gráfico.'
+
+        async def provider_events(*args):
+            yield {'type': 'answer_delta', 'text': answer}
+            yield {'type': 'complete', 'answer': answer, 'tool_results': []}
+
+        async def read_events():
+            return [
+                json.loads(event)
+                async for event in stream_turn(1, None, 'Simule.', [], None, None)
+            ]
+
+        for delay, expected in (
+            (0, [answer]),
+            (1, ['Projeção ', 'pronta.\n', 'Confira ', 'o ', 'gráfico.']),
+        ):
+            with self.subTest(delay=delay), override_settings(CHAT_STREAM_TEST_DELAY_MS=delay):
+                with patch('chat.views.stream_chat', provider_events), patch(
+                    'chat.views.save_turn', return_value=('conversation', 1),
+                ) as save:
+                    events = asyncio.run(read_events())
+                self.assertEqual(events[0]['type'], 'heartbeat')
+                self.assertEqual(events[-1]['type'], 'done')
+                self.assertEqual([event['text'] for event in events[1:-1]], expected)
+                self.assertEqual(save.call_args.args[3]['answer'], answer)
+
+
+@override_settings(OPENAI_API_KEY='test-key', ALLOWED_HOSTS=['localhost'], CHAT_STREAM_TEST_DELAY_MS=0)
 class StreamingChatTests(APITransactionTestCase):
     def setUp(self):
         from rest_framework.authtoken.models import Token
