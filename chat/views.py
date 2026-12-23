@@ -27,7 +27,7 @@ from rest_framework.throttling import SimpleRateThrottle, UserRateThrottle
 from rest_framework.views import APIView
 from .models import ChatRequest, Conversation, Message
 from .serializers import ChatInputSerializer, MessageSerializer
-from .services import AIError, OpenAIProvider, model_tool_result, run_chat, stream_chat
+from .services import AIError, OpenAIProvider, format_tool_results, run_chat, stream_chat, visible_answer
 from .tools import TOOLS
 
 
@@ -179,7 +179,7 @@ class ChatStreamingResponse(StreamingHttpResponse):
 
 
 async def replay(assistant):
-    yield line({'type': 'answer_delta', 'text': assistant.content})
+    yield line({'type': 'answer_delta', 'text': visible_answer(assistant.content, assistant.tool_results)})
     for result in assistant.tool_results:
         yield line({'type': 'tool_result', 'tool_result': result})
     yield line({'type': 'done', 'conversation_id': str(assistant.conversation_id),
@@ -259,9 +259,11 @@ class ChatView(ChatAPIView):
             recent = list(conversation.messages.order_by('-id')[:20])
             for message in reversed(recent):
                 content = message.content
-                if message.role == 'assistant' and message.tool_results:
-                    results = [model_tool_result(result) for result in message.tool_results]
-                    content += '\nResultados anteriores: ' + json.dumps(results, ensure_ascii=False)
+                if message.role == 'assistant':
+                    content = visible_answer(content, message.tool_results)
+                    if results := format_tool_results(message.tool_results):
+                        if results not in content:
+                            content += '\nResultados anteriores:\n' + results
                 history.append({'role': message.role, 'content': content})
 
         streaming = request.headers.get('Accept') == NDJSON and isinstance(request._request, ASGIRequest)
@@ -276,7 +278,8 @@ class ChatView(ChatAPIView):
             if streaming:
                 return ChatStreamingResponse(replay(assistant))
             return Response({'conversation_id': str(assistant.conversation_id),
-                             'answer': assistant.content, 'tool_results': assistant.tool_results})
+                             'answer': visible_answer(assistant.content, assistant.tool_results),
+                             'tool_results': assistant.tool_results})
 
         # The streaming iterator owns the reservation once the response is returned.
         handed_off = False

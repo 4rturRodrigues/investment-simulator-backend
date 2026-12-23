@@ -6,7 +6,7 @@ from django.contrib.auth import get_user_model
 from django.test import SimpleTestCase, override_settings
 from rest_framework.test import APITestCase, APITransactionTestCase
 from chat.models import Conversation, Message
-from chat.services import AIError, OpenAIProvider, run_chat
+from chat.services import AIError, OpenAIProvider, run_chat, stream_chat
 from chat.tools import execute_tool
 from chat.views import stream_turn
 
@@ -210,6 +210,14 @@ class ToolTests(SimpleTestCase):
         provider.respond.return_value = final('Qual a taxa anual?')
         self.assertEqual(run_chat([], 'Simule', provider)['tool_results'], [])
 
+    def test_raw_result_is_replaced_with_formatted_calculation(self):
+        provider = Mock()
+        provider.respond.side_effect = [call(), final('Resultado: {"final_amount": "123.45"}')]
+        result = run_chat([], 'Simule', provider)
+        self.assertIn('Saldo final: R$ 2.200,00', result['answer'])
+        self.assertNotIn('123.45', result['answer'])
+        self.assertEqual(result['tool_results'][0]['result']['final_amount'], '2200.00')
+
     @override_settings(AI_MAX_ROUNDS=2)
     def test_loop_limit(self):
         provider = Mock()
@@ -285,6 +293,18 @@ class ChatAPITests(APITestCase):
         self.assertEqual(self.client.post('/api/chat/', {
             'prompt': 'oi', 'conversation_id': str(conversation.id)}).status_code, 404)
 
+    @patch('chat.views.run_chat')
+    def test_saved_json_is_formatted_in_history_and_follow_up(self, run):
+        previous = run_chat([], 'Simule', Mock(respond=Mock(side_effect=[call(), final()])))
+        run.return_value = {**previous, 'answer': '[{"final_amount": "2200.00"}]'}
+        response = self.client.post('/api/chat/', {'prompt': 'Simule'})
+        conversation_id = response.data['conversation_id']
+        saved = self.client.get(f'/api/conversations/{conversation_id}/').data['messages'][-1]
+        self.assertIn('Saldo final: R$ 2.200,00', saved['content'])
+        self.assertNotIn('final_amount', saved['content'])
+        self.client.post('/api/chat/', {'prompt': 'E antes?', 'conversation_id': conversation_id})
+        self.assertEqual(run.call_args.args[0][-1]['content'], saved['content'])
+
     @patch('chat.views.run_chat', side_effect=AIError('Indisponível', 503))
     def test_provider_failure_does_not_persist(self, run):
         self.assertEqual(self.client.post('/api/chat/', {'prompt': 'oi'}).status_code, 503)
@@ -293,6 +313,24 @@ class ChatAPITests(APITestCase):
 
 
 class StreamPacingTests(SimpleTestCase):
+    def test_json_split_across_deltas_never_reaches_chat(self):
+        chunks = ['Resultado anterior: ', '`', '``json\n[', '{"final_amount": "2200.00"}]', '\n```']
+
+        async def provider_stream(messages, client):
+            for chunk in chunks:
+                yield 'delta', chunk
+            yield 'completed', final(''.join(chunks))['output']
+
+        async def read_events():
+            provider = Mock(stream=provider_stream)
+            return [event async for event in stream_chat([], 'Qual foi o resultado?', provider)]
+
+        events = asyncio.run(read_events())
+        self.assertEqual(events[0], {'type': 'answer_delta', 'text': chunks[0]})
+        self.assertEqual(events[1]['type'], 'answer_reset')
+        self.assertEqual(events[1]['text'], events[-1]['answer'])
+        self.assertNotIn('final_amount', json.dumps(events))
+
     def test_optional_delay_splits_text_without_changing_the_saved_answer(self):
         answer = 'Projeção pronta.\nConfira o gráfico.'
 

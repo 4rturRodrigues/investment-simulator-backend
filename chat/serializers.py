@@ -1,5 +1,6 @@
 from rest_framework import serializers
 from .models import Message
+from .services import visible_answer
 
 
 class ChatInputSerializer(serializers.Serializer):
@@ -9,6 +10,13 @@ class ChatInputSerializer(serializers.Serializer):
 
 
 class MessageSerializer(serializers.ModelSerializer):
+    content = serializers.SerializerMethodField()
+
+    def get_content(self, message):
+        if message.role == 'assistant':
+            return visible_answer(message.content, message.tool_results)
+        return message.content
+
     class Meta:
         model = Message
         fields = ['id', 'role', 'content', 'tool_results', 'created_at']
